@@ -1,50 +1,66 @@
 package dns
 
 import (
-	"log"
-	"net"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/miekg/dns"
 )
 
-type DNSServer struct {
-	Addr string
-	Conn *net.UDPConn
+type ServerSet struct {
+	UDP *dns.Server
+	TCP *dns.Server
 }
 
-func NewServer(addr string) (*DNSServer, error) {
-	udpAddr, err := net.ResolveUDPAddr("udp", addr)
-	if err != nil {
-		return nil, err
+func StartServers(addr string, handler dns.Handler) *ServerSet {
+	mux := dns.NewServeMux()
+	mux.HandleFunc(".", handler.ServeDNS)
+
+	udp := &dns.Server{
+		Addr:         addr,
+		Net:          "udp",
+		Handler:      mux,
+		UDPSize:      4096,
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 5 * time.Second,
 	}
-	conn, err := net.ListenUDP("udp", udpAddr)
-	if err != nil {
-		return nil, err
+	tcp := &dns.Server{
+		Addr:         addr,
+		Net:          "tcp",
+		Handler:      mux,
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 5 * time.Second,
 	}
-	return &DNSServer{
-		Addr: addr,
-		Conn: conn,
-	}, nil
+
+	go func() {
+		slog.Info("listening", "addr", addr, "proto", "udp")
+		if err := udp.ListenAndServe(); err != nil {
+			slog.Error("udp server error", "error", err)
+		}
+	}()
+	go func() {
+		slog.Info("listening", "addr", addr, "proto", "tcp")
+		if err := tcp.ListenAndServe(); err != nil {
+			slog.Error("tcp server error", "error", err)
+		}
+	}()
+
+	return &ServerSet{UDP: udp, TCP: tcp}
 }
 
-func (s *DNSServer) Start() {
-	defer s.Conn.Close()
-	log.Printf("DNS server is listening on %s", s.Addr)
+func WaitForShutdown(ss *ServerSet) {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	s := <-sig
+	slog.Info("shutting down", "signal", s)
 
-	buf := make([]byte, 512)
-	for {
-		n, clientAddr, err := s.Conn.ReadFromUDP(buf)
-		if err != nil {
-			log.Printf("Error reading from UDP: %v", err)
-			continue
-		}
-
-		log.Printf("Received %d bytes from %s", n, clientAddr)
-
-		_, err = s.Conn.WriteToUDP(buf[:n], clientAddr)
-		if err != nil {
-			log.Printf("Error writing to UDP: %v", err)
-			continue
-		}
-
-		log.Printf("Sent %d bytes back to %s", n, clientAddr)
+	if ss.UDP != nil {
+		ss.UDP.Shutdown()
+	}
+	if ss.TCP != nil {
+		ss.TCP.Shutdown()
 	}
 }
